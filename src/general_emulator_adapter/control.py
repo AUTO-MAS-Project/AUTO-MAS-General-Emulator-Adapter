@@ -99,7 +99,7 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
         return DeviceInfo(device.info.name, status, device.info.adb_address)
 
     async def refresh(self) -> None:
-        for device in list(self.config.devices.values()):
+        for device in self.config.devices.values():
             if device.info.adb_address:
                 device.info.status = (await self.device_info(device.uid)).status
                 await device.commit()
@@ -332,18 +332,17 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
             raise RuntimeError(result.failure_detail())
 
     async def create_instance(self, name: str | None = None) -> UUID:
-        slot = next(
-            index
-            for index in range(len(self.config.devices) + 1)
-            if str(index) not in self.config.devices
+        index = next(
+            str(candidate)
+            for candidate in range(len(self.config.devices) + 1)
+            if str(candidate) not in self.config.devices
         )
         uid = self.config.devices.add(
             GeneralDevice,
             payload={
                 "info": {
                     "name": name or "Android 连接",
-                    "index": str(slot),
-                    "slot": slot,
+                    "index": index,
                 }
             },
         )
