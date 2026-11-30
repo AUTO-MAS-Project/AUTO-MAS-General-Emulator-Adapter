@@ -7,10 +7,11 @@ import re
 import tempfile
 from pathlib import Path
 from typing import BinaryIO, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import psutil
 from auto_mas_core import (
+    Config,
     DeviceStatus,
     DeviceSubscribeError,
     EmulatorControl,
@@ -63,8 +64,6 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
 
     def device(self, uid: UUID) -> GeneralDevice:
         device = self.config.devices[uid]
-        if device.info.tombstone:
-            raise KeyError("设备连接已删除")
         return device
 
     async def _adb(self, uid: UUID, *args: str, timeout: float = 20) -> ProcessResult:
@@ -100,8 +99,8 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
         return DeviceInfo(device.info.name, status, device.info.adb_address)
 
     async def refresh(self) -> None:
-        for device in list(self.config.devices.values()):
-            if device.info.adb_address and not device.info.tombstone:
+        for device in self.config.devices.values():
+            if device.info.adb_address:
                 device.info.status = (await self.device_info(device.uid)).status
                 await device.commit()
 
@@ -157,7 +156,7 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
 
     async def startup(self) -> None:
         for device in list(self.config.devices.values()):
-            if not device.session.backup or device.info.tombstone:
+            if not device.session.backup:
                 continue
             try:
                 await self._on_device_subscribed(device.uid, None)
@@ -191,7 +190,7 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
                     self._audio_mute_states,
                     str(device_uid),
                     lambda: asyncio.to_thread(self._audio_pids, device_uid),
-                    silence_enabled=lambda: self.runtime.silent,
+                    silence_enabled=lambda: Config.setting.Function.IfSilence,
                 )
             sub = self._subs.get(device_uid)
             expect = sub.expect if sub is not None else None
@@ -333,16 +332,17 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
             raise RuntimeError(result.failure_detail())
 
     async def create_instance(self, name: str | None = None) -> UUID:
-        uid = uuid4()
-        slot = max((d.info.slot for d in self.config.devices.values()), default=-1) + 1
-        self.config.devices.add(
+        index = next(
+            str(candidate)
+            for candidate in range(len(self.config.devices) + 1)
+            if str(candidate) not in self.config.devices
+        )
+        uid = self.config.devices.add(
             GeneralDevice,
-            uid=uid,
             payload={
                 "info": {
                     "name": name or "Android 连接",
-                    "index": str(slot),
-                    "slot": slot,
+                    "index": index,
                 }
             },
         )
@@ -351,9 +351,8 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
 
     async def delete_instance(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        device = self.device(device_uid)
-        device.info.tombstone = True
-        await device.commit()
+        self.config.devices.remove(device_uid)
+        await self.config.devices.commit()
 
     async def install_app(
         self, device_uid: UUID, path: Path, *, ticket: LockTicket
