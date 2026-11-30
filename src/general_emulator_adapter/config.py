@@ -3,7 +3,7 @@
 from typing import Annotated
 
 from auto_mas_core import (
-    ConfigCollection,
+    DualKeyCollection,
     EmulatorEntry,
     ExecutablePath,
     UiVisibility,
@@ -31,4 +31,13 @@ class GeneralGame(EmulatorEntry):
         )
 
     info: Info = Field(default_factory=Info)  # pyright: ignore[reportIncompatibleVariableOverride]
-    devices: ConfigCollection[GeneralDevice] = collection(GeneralDevice)  # type: ignore[assignment]  # pyright: ignore[reportIncompatibleVariableOverride]
+    devices: DualKeyCollection[GeneralDevice] = collection(  # pyright: ignore[reportIncompatibleVariableOverride]
+        GeneralDevice, collection_type=DualKeyCollection
+    )
+
+
+@GeneralGame.connect(phase="runtime", group="info")
+async def rebuild_on_configuration_change(sender, event):
+    """驱动捕获的配置改变时重建，名称与设置策略变化沿用当前控制器。"""
+    if event.field in {"adb_path", "path"} and event.value != event.old_value:
+        await sender._control.rebuild()
