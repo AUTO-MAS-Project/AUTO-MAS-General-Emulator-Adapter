@@ -59,6 +59,24 @@ jobs:
           if missing := required - files:
               raise SystemExit(f"wheel 缺少插件文件：{sorted(missing)}")
           PY
+      - name: 检出固定宿主以验证旧连接兼容性
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: 1892e6cc0e6c11607f0517e7bec0b655a830b26b
+          path: host
+          persist-credentials: false
+      - name: 验证已有连接仍可添加实例
+        if: github.event_name == 'pull_request'
+        env:
+          AUTO_MAS_ENV: development
+        run: |
+          python -m pip install -r host/plugins/auto_mas_core/host-dependencies.txt
+          python -m pip install --no-deps dist/*.whl
+          export PYTHONPATH="$GITHUB_WORKSPACE/host:$GITHUB_WORKSPACE/host/plugins/auto_mas_core/src"
+          cd "$(mktemp -d)"
+          python -m unittest discover -s "$GITHUB_WORKSPACE/tests"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-distributions
