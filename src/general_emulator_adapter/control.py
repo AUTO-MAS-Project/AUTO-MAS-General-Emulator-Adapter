@@ -38,19 +38,6 @@ from .process import (
 
 
 class Control(EmulatorControl[GeneralGame, GeneralDevice]):
-    capabilities = (
-        "open",
-        "close",
-        "show",
-        "hide",
-        "minimize",
-        "maximize",
-        "create_instance",
-        "delete_instance",
-        "install_app",
-        "open_store",
-    )
-
     def __init__(self, config: GeneralGame | None = None) -> None:
         super().__init__(config=config)
         self._processes: dict[UUID, ProcessManager] = {}
@@ -154,7 +141,7 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
                 finally:
                     handle.close()
 
-    async def startup(self) -> None:
+    async def restore_resources(self) -> None:
         for device in list(self.config.devices.values()):
             if not device.session.backup:
                 continue
@@ -376,10 +363,7 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
     def get_adb_path(self) -> Path | None:
         return self.config.info.adb_path
 
-    def recovery_pending(self, uid: UUID) -> bool:
-        return bool(self.config.devices[uid].session.backup)
-
-    async def teardown(self) -> None:
+    async def close_resources(self) -> None:
         for uid in list(self._audio_mute_states):
             await restore_audio_before_close(self._audio_mute_states, uid)
         for manager in self._processes.values():
