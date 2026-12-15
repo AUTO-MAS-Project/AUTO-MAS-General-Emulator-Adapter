@@ -1,6 +1,6 @@
-import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
 from auto_mas_core import TRIGGER_TICKET, ConfigCollection, EmulatorExpect
@@ -12,6 +12,12 @@ from general_emulator_adapter.control import Control
 
 
 class DeviceActionsTest(unittest.IsolatedAsyncioTestCase):
+    def emulator_path(self) -> Path:
+        # 宿主在所有平台都按 Windows 可执行文件后缀校验启动路径。
+        path = Path(self.enterContext(TemporaryDirectory())) / "emulator.exe"
+        path.touch()
+        return path
+
     async def make_device(self, *, path=None, address="127.0.0.1:16384"):
         self.games = ConfigCollection.build([GeneralGame])
         await self.games.activate()
@@ -49,12 +55,13 @@ class DeviceActionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.actions()["open"])
 
     async def test_external_window_does_not_grant_process_ownership(self):
-        await self.make_device(path=sys.executable)
+        path = self.emulator_path()
+        await self.make_device(path=path)
         self.assertTrue(self.actions()["open"])
         process = Mock()
         process.pid = 123
-        process.info = {"name": Path(sys.executable).resolve().name}
-        process.exe.return_value = sys.executable
+        process.info = {"name": path.name}
+        process.exe.return_value = str(path)
         module = "general_emulator_adapter.process"
         with (
             patch(f"{module}.IS_WINDOWS", True),
@@ -80,7 +87,7 @@ class DeviceActionsTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.actions()["show"])
 
     async def test_launched_child_can_close_without_window_until_it_exits(self):
-        await self.make_device(path=sys.executable, address="test-serial")
+        await self.make_device(path=self.emulator_path(), address="test-serial")
         offline = ProcessResult("offline", "", 1)
         online = ProcessResult("device", "", 0)
         self.adb.side_effect = [offline, online, online, online]
