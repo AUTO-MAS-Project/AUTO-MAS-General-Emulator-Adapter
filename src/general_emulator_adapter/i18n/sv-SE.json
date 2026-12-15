@@ -1,3 +1,11 @@
 {
-  "plugins.general_emulator_adapter.display_name": "Allmän emulatoradapter"
+  "plugins.general_emulator_adapter.display_name": "Allmän emulatoradapter",
+  "plugins.general_emulator_adapter.game.config.info.adb_path.label": "ADB körbar",
+  "plugins.general_emulator_adapter.game.config.action.create_instance.label": "Lägg till enhetsanslutning",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.label": "Ta bort enhetsanslutning",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.confirm": "Ta bort anslutningen? Emulatorinstansen och dess data behålls.",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.label": "ADB-adress",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.tip": "Ange en ADB-adress eller enhetens serienummer.",
+  "plugins.general_emulator_adapter.device.config.info.arguments.label": "Startargument",
+  "plugins.general_emulator_adapter.device.config.info.arguments.tip": "Ange ett argument per rad. Mellanslag inom en rad behålls."
 }

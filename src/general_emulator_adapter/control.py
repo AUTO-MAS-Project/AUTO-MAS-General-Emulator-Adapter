@@ -1,339 +1,219 @@
-"""通用模拟器的可选进程启动、ADB 就绪与应用操作。"""
+"""通用模拟器的设备生命周期、应用与窗口操作。"""
 
 import asyncio
-import hashlib
-import os
-import re
-import tempfile
 from pathlib import Path
 from typing import BinaryIO, Literal
 from uuid import UUID
 
-import psutil
 from auto_mas_core import (
+    BackgroundTaskGroup,
     Config,
     DeviceStatus,
-    DeviceSubscribeError,
     EmulatorControl,
     EmulatorExpect,
     LockTicket,
-    config_manager,
 )
 from auto_mas_core.devices import DeviceInfo, DeviceRef
-from auto_mas_core.utils import (
-    ProcessInfo,
-    ProcessManager,
-    ProcessResult,
-    ProcessRunner,
-    file_lock,
-    get_logger,
-)
+from auto_mas_core.utils import IS_WINDOWS, ProcessManager, get_logger
 
+from .adb import Adb
 from .config import GeneralDevice, GeneralGame
-from .process import (
-    AudioMuteRecord,
-    apply_launch_audio_mute,
-    restore_audio_before_close,
-)
+from .process import LaunchAudio, find_window_process, has_window, maximize_window
+
+logger = get_logger("通用模拟器")
 
 
 class Control(EmulatorControl[GeneralGame, GeneralDevice]):
     def __init__(self, config: GeneralGame | None = None) -> None:
         super().__init__(config=config)
-        self._processes: dict[UUID, ProcessManager] = {}
-        self._resources: dict[UUID, BinaryIO] = {}
+        self.background_tasks: BackgroundTaskGroup | None = None
         self._operation = asyncio.Lock()
-        self._audio_mute_states: dict[str, AudioMuteRecord] = {}
+        self._resources: dict[UUID, tuple[Adb, BinaryIO]] = {}
+        # 只登记自己启动的进程，定位到外部窗口不意味着可以关闭它。
+        self._launched: dict[UUID, ProcessManager] = {}
+        self._audio: dict[UUID, LaunchAudio] = {}
 
     @property
     def busy(self) -> bool:
         return self._operation.locked()
 
-    def device(self, uid: UUID) -> GeneralDevice:
-        device = self.config.devices[uid]
-        return device
+    def _adb(self, uid: UUID) -> Adb:
+        return Adb(self.config.devices[uid], self.config.info.adb_path)
 
-    async def _adb(self, uid: UUID, *args: str, timeout: float = 20) -> ProcessResult:
-        device = self.device(uid)
-        if not device.info.adb_address:
-            raise ValueError("尚未配置 ADB 地址")
-        adb = self.config.info.adb_path or "adb"
-        if ":" in device.info.adb_address:
-            await ProcessRunner.run_process(
-                adb,
-                "connect",
-                device.info.adb_address,
-                timeout=timeout,
-                if_merge_std=True,
-            )
-        return await ProcessRunner.run_process(
-            adb,
-            "-s",
-            device.info.adb_address,
-            *args,
-            timeout=timeout,
-            if_merge_std=True,
-        )
-
-    async def device_info(self, uid: UUID) -> DeviceInfo:
-        result = await self._adb(uid, "get-state")
-        status = (
-            DeviceStatus.ONLINE
-            if result.returncode == 0 and result.stdout.strip() == "device"
-            else DeviceStatus.OFFLINE
-        )
-        device = self.device(uid)
-        return DeviceInfo(device.info.name, status, device.info.adb_address)
+    async def _host_process(self, device: GeneralDevice) -> ProcessManager | None:
+        manager = self._launched.get(device.uid)
+        if manager is not None and await manager.is_running():
+            return manager
+        return await find_window_process(self.config.info.path, device.info.arguments)
 
     async def refresh(self) -> None:
-        for device in self.config.devices.values():
-            if device.info.adb_address:
-                device.info.status = (await self.device_info(device.uid)).status
-                await device.commit()
+        async with self.operation_scope(self._operation):
+            await self._refresh()
 
-    async def _restore(self, uid: UUID) -> None:
-        device = self.device(uid)
-        if device.session.backup:
-            for command, value in device.session.backup.items():
-                result = await self._adb(uid, "shell", "wm", command, value or "reset")
-                if result.returncode != 0:
-                    raise RuntimeError(result.failure_detail())
-            device.session.backup = {}
-            await device.commit()
-            await config_manager.flush()
+    async def _refresh(self) -> None:
+        for device in self.config.devices.values():
+            if not device.info.adb_address:
+                await device.update_status(DeviceStatus.OFFLINE)
+                continue
+            adb = self._adb(device.uid)
+            status = await adb.status()
+            if status != DeviceStatus.ONLINE:
+                await device.update_status(status)
+                continue
+            manager = await self._host_process(device)
+            owned = manager is not None and manager.launched_process is not None
+            await device.update_status(
+                status,
+                can_close=owned or await adb.can_close(),
+                has_window=manager is not None
+                and await asyncio.to_thread(has_window, manager),
+            )
 
     async def _on_device_subscribed(
         self, device_uid: UUID, expect: object | None
     ) -> None:
         if expect is not None and not isinstance(expect, EmulatorExpect):
             raise TypeError("通用模拟器期望须为 EmulatorExpect")
-        device = self.device(device_uid)
-        if not device.info.adb_address:
-            raise ValueError("尚未配置 ADB 地址")
-        key = hashlib.sha256(device.info.adb_address.encode()).hexdigest()
-        directory = Path(tempfile.gettempdir()) / "AUTO-MAS" / "adb-locks"
-        directory.mkdir(parents=True, exist_ok=True)
-        handle = (directory / key).open("a+b")
+        adb = self._adb(device_uid)
+        self._resources[device_uid] = (adb, adb.acquire())
         try:
-            file_lock.acquire(handle)
-        except OSError as error:
-            handle.close()
-            raise DeviceSubscribeError(
-                "ADB 设备已被其他任务占用", usage="其他 Android 任务"
-            ) from error
-        self._resources[device_uid] = handle
-        try:
-            await self._restore(device_uid)
-        except Exception as error:
-            get_logger("通用模拟器").warning(f"配置恢复失败，保留原备份并继续：{error}")
-        # 离线设备开机后才可通过 wm 设置；实际写入在 open 中完成。
+            await adb.restore_display()
+        except Exception as error:  # noqa: BLE001 - 离线设备开机后才可写入显示设置
+            logger.warning(f"配置恢复失败，保留原备份并继续：{error}")
 
     async def _on_device_unsubscribed(self, device_uid: UUID) -> None:
-        if device_uid not in self._resources:
-            return
-        try:
-            await self._restore(device_uid)
-        finally:
-            handle = self._resources.pop(device_uid, None)
-            if handle is not None:
-                try:
-                    file_lock.release(handle)
-                finally:
-                    handle.close()
+        resource = self._resources.pop(device_uid, None)
+        if resource is not None:
+            adb, handle = resource
+            await adb.restore_and_release(handle)
 
     async def restore_resources(self) -> None:
-        for device in list(self.config.devices.values()):
+        for device in self.config.devices.values():
             if not device.session.backup:
                 continue
             try:
-                await self._on_device_subscribed(device.uid, None)
-                await self._on_device_unsubscribed(device.uid)
-            except Exception as error:
-                get_logger("通用模拟器").warning(f"启动恢复失败，留待下次尝试：{error}")
+                adb = self._adb(device.uid)
+                handle = adb.acquire()
+                await adb.restore_and_release(handle)
+            except Exception as error:  # noqa: BLE001 - 单台设备离线不妨碍其余设备恢复
+                logger.warning(f"启动恢复失败，留待下次尝试：{error}")
+
+    async def _ensure_online(self, adb: Adb) -> None:
+        if await adb.status() == DeviceStatus.ONLINE:
+            return
+        uid = adb.device.uid
+        path = self.config.info.path
+        current = self._launched.get(uid)
+        launched = None
+        if path is not None and (current is None or not await current.is_running()):
+            launched = ProcessManager()
+            await launched.open_process(
+                path, *adb.device.info.arguments, breakaway=True
+            )
+            self._launched[uid] = launched
+        async with asyncio.timeout(self.config.info.max_wait_time):
+            while await adb.status() != DeviceStatus.ONLINE:
+                await asyncio.sleep(1)
+        if launched is None or not IS_WINDOWS or self.background_tasks is None:
+            return
+        await self._restore_audio(uid)
+        pid = launched.main_pid
+        if pid is not None and Config.setting.Function.IfSilence:
+            audio = await LaunchAudio.start(self.background_tasks, pid)
+            if audio is not None:
+                self._audio[uid] = audio
 
     async def open(
         self, device_uid: UUID, package: str | None = None, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
-        device = self.device(device_uid)
         async with self.operation_scope(self._operation):
-            launched = False
-            if (
-                await self.device_info(device_uid)
-            ).status != DeviceStatus.ONLINE and self.config.info.path is not None:
-                manager = self._processes.setdefault(device_uid, ProcessManager())
-                if not await manager.is_running():
-                    await manager.open_process(
-                        self.config.info.path, *device.info.arguments, breakaway=True
-                    )
-                    launched = True
-            async with asyncio.timeout(self.config.info.max_wait_time):
-                while (
-                    await self.device_info(device_uid)
-                ).status != DeviceStatus.ONLINE:
-                    await asyncio.sleep(1)
-            if launched:
-                await apply_launch_audio_mute(
-                    self._audio_mute_states,
-                    str(device_uid),
-                    lambda: asyncio.to_thread(self._audio_pids, device_uid),
-                    silence_enabled=lambda: Config.setting.Function.IfSilence,
-                )
+            adb = self._adb(device_uid)
+            await self._ensure_online(adb)
             sub = self._subs.get(device_uid)
-            expect = sub.expect if sub is not None else None
-            if isinstance(expect, EmulatorExpect):
-                if not device.session.backup:
-                    backup = {}
-                    for command in ("size", "density"):
-                        result = await self._adb(device_uid, "shell", "wm", command)
-                        if result.returncode != 0:
-                            raise RuntimeError(result.failure_detail())
-                        match = re.search(
-                            r"Override (?:size|density):\s*(\S+)", result.stdout
-                        )
-                        backup[command] = match.group(1) if match else ""
-                    device.session.backup = backup
-                    await device.commit()
-                    await config_manager.flush()
-                result = await self._adb(
-                    device_uid, "shell", "wm", "size", f"{expect.width}x{expect.height}"
-                )
-                if result.returncode != 0:
-                    raise RuntimeError(result.failure_detail())
-                if expect.dpi is not None:
-                    result = await self._adb(
-                        device_uid, "shell", "wm", "density", str(expect.dpi)
-                    )
-                    if result.returncode != 0:
-                        raise RuntimeError(result.failure_detail())
+            if sub and isinstance(sub.expect, EmulatorExpect):
+                await adb.apply_display(sub.expect)
             if package:
-                await self.launch_app(device_uid, package, ticket=ticket)
-            await self.refresh()
+                await adb.launch_app(package)
+            await self._refresh()
 
     async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        await restore_audio_before_close(self._audio_mute_states, str(device_uid))
-        manager = self._processes.get(device_uid)
-        if manager is not None:
-            await manager.kill()
-        else:
-            result = await self._adb(device_uid, "emu", "kill")
-            if result.returncode != 0:
-                raise RuntimeError("此设备不提供模拟器关闭入口")
-        await self.refresh()
+        async with self.operation_scope(self._operation):
+            await self._restore_audio(device_uid)
+            manager = self._launched.get(device_uid)
+            if manager is not None and await manager.is_running():
+                await manager.kill()
+            else:
+                adb = self._adb(device_uid)
+                if not await adb.can_close():
+                    raise RuntimeError(
+                        "未持有此实例的启动进程，设备也未提供模拟器关闭入口"
+                    )
+                await adb.run("emu", "kill")
+            self._launched.pop(device_uid, None)
+            await self._refresh()
 
     async def _window(
         self,
         uid: UUID,
-        action: Literal["show_window", "hide_window", "minimize_window"],
         ticket: LockTicket,
+        action: Literal["show", "hide", "minimize", "maximize"],
     ) -> None:
         self.check_subscription(uid, ticket)
-        manager = await self._host_process(uid)
-        if not await getattr(manager, action)():
+        manager = await self._host_process(self.config.devices[uid])
+        if manager is None:
             raise RuntimeError("此设备未提供可控制的宿主窗口")
-
-    async def _host_process(self, uid: UUID) -> ProcessManager:
-        manager = self._processes.get(uid)
-        if manager is not None and await manager.is_running():
-            return manager
-        path = self.config.info.path
-        if path is None:
-            raise RuntimeError("此设备未配置宿主程序，不能操作窗口")
-        identity = os.path.normcase(str(path.resolve()))
-        arguments = self.device(uid).info.arguments
-
-        def matching_pids() -> list[int]:
-            return [
-                proc.pid
-                for proc in psutil.process_iter(["exe", "cmdline"])
-                if proc.info["exe"]
-                and os.path.normcase(str(Path(proc.info["exe"]).resolve())) == identity
-                and (not arguments or (proc.info["cmdline"] or [])[1:] == arguments)
-            ]
-
-        matches = await asyncio.to_thread(matching_pids)
-        if len(matches) != 1:
-            raise RuntimeError("无法按宿主程序和启动参数唯一定位设备窗口")
-        manager = ProcessManager()
-        await manager.search_process(
-            ProcessInfo(pid=matches[0]), timeout_seconds=1, owned=False
-        )
-        self._processes[uid] = manager
-        return manager
+        match action:
+            case "show":
+                ok = await manager.show_window()
+            case "hide":
+                ok = await manager.hide_window()
+            case "minimize":
+                ok = await manager.minimize_window()
+            case "maximize":
+                ok = await asyncio.to_thread(maximize_window, manager)
+        if not ok:
+            raise RuntimeError("模拟器窗口操作失败")
 
     async def show(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._window(device_uid, "show_window", ticket)
+        await self._window(device_uid, ticket, "show")
 
     async def hide(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._window(device_uid, "hide_window", ticket)
+        await self._window(device_uid, ticket, "hide")
 
     async def minimize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._window(device_uid, "minimize_window", ticket)
+        await self._window(device_uid, ticket, "minimize")
 
     async def maximize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        self.check_subscription(device_uid, ticket)
-        manager = await self._host_process(device_uid)
-        if manager.main_hwnd is None:
-            raise RuntimeError("此设备未提供可控制的宿主窗口")
-        import win32con
-        import win32gui
-
-        win32gui.ShowWindow(manager.main_hwnd, win32con.SW_MAXIMIZE)
-        if (
-            win32gui.GetWindowPlacement(manager.main_hwnd)[1]
-            != win32con.SW_SHOWMAXIMIZED
-        ):
-            raise RuntimeError("模拟器窗口未能最大化")
+        await self._window(device_uid, ticket, "maximize")
 
     async def launch_app(
         self, device_uid: UUID, package: str, *, ticket: LockTicket
     ) -> None:
         self.check_subscription(device_uid, ticket)
-        result = await self._adb(
-            device_uid,
-            "shell",
-            "monkey",
-            "-p",
-            package,
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "1",
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.failure_detail())
+        await self._adb(device_uid).launch_app(package)
 
     async def open_store(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         self.check_subscription(device_uid, ticket)
-        result = await self._adb(
-            device_uid,
-            "shell",
-            "am",
-            "start",
-            "-a",
-            "android.intent.action.VIEW",
-            "-d",
-            "market://search?q=game",
-        )
-        if result.returncode != 0:
-            raise RuntimeError(result.failure_detail())
+        await self._adb(device_uid).open_store()
+
+    async def install_app(
+        self, device_uid: UUID, path: Path, *, ticket: LockTicket
+    ) -> None:
+        self.check_subscription(device_uid, ticket)
+        await self._adb(device_uid).install(path, self.config.info.max_wait_time)
 
     async def create_instance(self, name: str | None = None) -> UUID:
-        index = next(
-            str(candidate)
-            for candidate in range(len(self.config.devices) + 1)
-            if str(candidate) not in self.config.devices
-        )
-        uid = self.config.devices.add(
+        devices = self.config.devices
+        # 已有连接的编号可能是任意字符串，新增时选择第一个未使用的数字。
+        used = {device.info.index for device in devices.values()}
+        index = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
+        uid = devices.add(
             GeneralDevice,
-            payload={
-                "info": {
-                    "name": name or "Android 连接",
-                    "index": index,
-                }
-            },
+            payload={"info": {"name": name or "Android 连接", "index": index}},
         )
-        await self.config.devices.commit()
+        await devices.commit()
         return uid
 
     async def delete_instance(self, device_uid: UUID, *, ticket: LockTicket) -> None:
@@ -341,44 +221,32 @@ class Control(EmulatorControl[GeneralGame, GeneralDevice]):
         self.config.devices.remove(device_uid)
         await self.config.devices.commit()
 
-    async def install_app(
-        self, device_uid: UUID, path: Path, *, ticket: LockTicket
-    ) -> None:
-        self.check_subscription(device_uid, ticket)
-        result = await self._adb(
-            device_uid,
-            "install",
-            "-r",
-            str(path),
-            timeout=self.config.info.max_wait_time,
-        )
-        if result.returncode != 0 or "Success" not in result.stdout:
-            raise RuntimeError(result.failure_detail())
+    async def device_info(self, uid: UUID) -> DeviceInfo:
+        adb = self._adb(uid)
+        return DeviceInfo(adb.device.info.name, await adb.status(), adb.address)
 
     def resolve_device(self, uid: UUID) -> DeviceRef:
         return DeviceRef(
-            "general", str(self.config.info.path or ""), self.device(uid).info.index
+            "general",
+            str(self.config.info.path or ""),
+            self.config.devices[uid].info.index,
         )
 
     def get_adb_path(self) -> Path | None:
         return self.config.info.adb_path
 
-    async def close_resources(self) -> None:
-        for uid in list(self._audio_mute_states):
-            await restore_audio_before_close(self._audio_mute_states, uid)
-        for manager in self._processes.values():
-            await manager.clear()
+    async def _restore_audio(self, uid: UUID) -> None:
+        record = self._audio.get(uid)
+        if record is not None:
+            await record.restore()
+            del self._audio[uid]
 
-    def _audio_pids(self, uid: UUID) -> list[int]:
-        manager = self._processes.get(uid)
-        pid = manager.main_pid if manager is not None else None
-        if pid is None:
-            return []
-        try:
-            children = psutil.Process(pid).children(recursive=True)
-        except psutil.NoSuchProcess:
-            return []
-        return [pid, *(child.pid for child in children)]
+    async def close_resources(self) -> None:
+        for uid in list(self._audio):
+            await self._restore_audio(uid)
+        for manager in self._launched.values():
+            await manager.clear()
+        self._launched.clear()
 
 
 async def search() -> list[GeneralGame]:

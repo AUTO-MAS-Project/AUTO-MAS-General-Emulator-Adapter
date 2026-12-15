@@ -1,3 +1,11 @@
 {
-  "plugins.general_emulator_adapter.display_name": "汎用エミュレーター"
+  "plugins.general_emulator_adapter.display_name": "汎用エミュレーター",
+  "plugins.general_emulator_adapter.game.config.info.adb_path.label": "ADB 実行ファイル",
+  "plugins.general_emulator_adapter.game.config.action.create_instance.label": "デバイス接続を追加",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.label": "デバイス接続を削除",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.confirm": "接続を削除しますか？エミュレーターのインスタンスとデータは保持されます。",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.label": "ADB アドレス",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.tip": "ADB アドレスまたはデバイスのシリアル番号を入力してください。",
+  "plugins.general_emulator_adapter.device.config.info.arguments.label": "起動引数",
+  "plugins.general_emulator_adapter.device.config.info.arguments.tip": "1 行につき 1 つの引数を入力してください。行内の空白は保持されます。"
 }

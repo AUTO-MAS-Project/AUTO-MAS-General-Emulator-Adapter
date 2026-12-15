@@ -1,3 +1,11 @@
 {
-  "plugins.general_emulator_adapter.display_name": "General Emulator Adapter"
+  "plugins.general_emulator_adapter.display_name": "General Emulator Adapter",
+  "plugins.general_emulator_adapter.game.config.info.adb_path.label": "ADB executable",
+  "plugins.general_emulator_adapter.game.config.action.create_instance.label": "Add device connection",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.label": "Remove device connection",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.confirm": "Remove this connection? The emulator instance and its data will be kept.",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.label": "ADB address",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.tip": "Enter an ADB address or a device serial number.",
+  "plugins.general_emulator_adapter.device.config.info.arguments.label": "Launch arguments",
+  "plugins.general_emulator_adapter.device.config.info.arguments.tip": "Enter one argument per line. Spaces within a line are preserved."
 }
