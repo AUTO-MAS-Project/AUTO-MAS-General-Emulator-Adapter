@@ -1,16 +1,25 @@
 <!-- auto-mas:i18n
 {
   "display_name_i18n": {
+    "de_DE": "Allgemeiner Emulatoradapter",
+    "sv_SE": "Allmän emulatoradapter",
+    "zh_TW": "通用模擬器適配",
     "zh_CN": "通用模拟器适配",
     "en": "General Emulator Adapter",
     "ja": "汎用エミュレーター"
   },
   "description_i18n": {
+    "de_DE": "Emulatoren und physische Android-Geräte über ADB anbinden.",
+    "sv_SE": "Anslut emulatorer och fysiska Android-enheter via ADB.",
+    "zh_TW": "透過啟動程式及 ADB 連線模擬器或原生 Android 裝置",
     "zh_CN": "通过启动程序及 ADB 连接模拟器或原生 Android 设备",
     "en": "Emulators and native Android devices through ADB",
     "ja": "ADB による Android デバイス管理"
   },
   "tags_i18n": {
+    "de_DE": ["Emulator"],
+    "sv_SE": ["Emulator"],
+    "zh_TW": ["模擬器"],
     "zh_CN": [
       "模拟器"
     ],
