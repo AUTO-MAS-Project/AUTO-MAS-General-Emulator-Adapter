@@ -1,139 +1,134 @@
-"""实例音频生命周期与宿主窗口操作。"""
+"""宿主窗口定位与本次启动的进程静音。"""
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from pathlib import Path
 
-from auto_mas_core.utils import IS_WINDOWS, get_logger
+import psutil
+from auto_mas_core import BackgroundTaskGroup, BackgroundTaskHandle
+from auto_mas_core.utils import IS_WINDOWS, ProcessInfo, ProcessManager, get_logger
 
-logger = get_logger("模拟器运行")
+logger = get_logger("通用模拟器")
+
+
+def _unique_pid(path: Path, arguments: list[str]) -> int | None:
+    """仅对同名程序读取路径和参数，多开时无法唯一定位就放弃操作。"""
+    target = path.resolve()
+    name = target.name.casefold()
+    match = None
+    for proc in psutil.process_iter(["name"]):
+        if (proc.info["name"] or "").casefold() != name:
+            continue
+        try:
+            if Path(proc.exe()).resolve() != target:
+                continue
+            if arguments and proc.cmdline()[1:] != arguments:
+                continue
+        except (psutil.Error, OSError):
+            continue
+        if match is not None:
+            return None
+        match = proc.pid
+    return match
+
+
+async def find_window_process(
+    path: Path | None, arguments: list[str]
+) -> ProcessManager | None:
+    """外部窗口仅用于窗口操作，不登记为本控制器的子进程。"""
+    if not IS_WINDOWS or path is None:
+        return None
+    pid = await asyncio.to_thread(_unique_pid, path, arguments)
+    if pid is None:
+        return None
+    manager = ProcessManager()
+    try:
+        await manager.search_process(
+            ProcessInfo(pid=pid, exe=str(path)), timeout_seconds=1, owned=False
+        )
+    except RuntimeError:
+        # 匹配后进程已经退出，ADB 连接仍可能可用。
+        return None
+    return manager
+
+
+def has_window(manager: ProcessManager) -> bool:
+    return manager.main_hwnd is not None
+
+
+def maximize_window(manager: ProcessManager) -> bool:
+    hwnd = manager.main_hwnd
+    if hwnd is None:
+        return False
+    import win32con
+    import win32gui
+
+    win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
+    return win32gui.GetWindowPlacement(hwnd)[1] == win32con.SW_SHOWMAXIMIZED
+
+
+def _audio_pids(pid: int) -> set[int]:
+    return {pid, *(child.pid for child in psutil.Process(pid).children(recursive=True))}
 
 
 @dataclass
-class AudioMuteRecord:
-    """一次启动的模拟器音频静音记录。
+class LaunchAudio:
+    """仅跟随本次启动的进程，记录已静音的会话以便关闭或卸载时还原。"""
 
-    ``states`` 只含已找到音频会话的 pid（记录到它们静音前的状态）；音频会话是
-    进程首次发声时才建立的，尚未出现的 pid 由 ``task`` 指向的后台任务继续等待。
-    """
+    group: BackgroundTaskGroup
+    pending: set[int]
+    states: dict[int, bool] = field(default_factory=dict)
+    task: BackgroundTaskHandle[None] | None = None
+    timer: asyncio.TimerHandle | None = None
+    deadline: float = field(default_factory=lambda: time.monotonic() + 600)
 
-    pids: Set[int]
-    states: Dict[int, bool] = field(default_factory=dict)
-    task: Optional[asyncio.Task] = None
-    timeout: float = 600.0
-    poll_interval: float = 5.0
-
-    def pending(self) -> Set[int]:
-        return self.pids - self.states.keys()
-
-
-async def _watch_and_mute(record: AudioMuteRecord) -> None:
-    """轮询等待目标进程的音频会话出现，出现即静音并记录先前状态。
-
-    游戏引擎往往在启动完成后数分钟才首次发声，音频会话届时才建立；按
-    ``poll_interval`` 重试到 ``timeout`` 为止，超时放弃（说明那条进程没在出声）。
-    被取消时先让进行中的一轮把结果落进记录再退出，保证这一轮刚静音上的会话不漏还原。
-    """
-    try:
-        from auto_mas_core.host.utils import audio
-    except ImportError:
-        logger.warning("音频静音组件不可用（缺少 pycaw），跳过静音")
-        return
-
-    deadline = time.monotonic() + record.timeout
-    while time.monotonic() < deadline:
-        mute_task = asyncio.create_task(audio.mute_once(record.pending()))
+    @classmethod
+    async def start(cls, group: BackgroundTaskGroup, pid: int) -> "LaunchAudio | None":
         try:
-            states = await asyncio.shield(mute_task)
-        except asyncio.CancelledError:
-            # 取消落在枚举进行中：线程无法中断，等这一轮跑完并把结果落进记录再传播，
-            # 否则它刚静音上的会话会因结果被丢弃而漏还原
-            with suppress(Exception):
-                record.states.update(await mute_task)
-            raise
-        if states:
-            record.states.update(states)
-            logger.info(f"已静音音频会话: {sorted(states)}")
-            if not record.pending():
-                return
-        await asyncio.sleep(record.poll_interval)
-    logger.warning(f"等待音频会话超时，未能静音: {sorted(record.pending())}")
+            record = cls(group, await asyncio.to_thread(_audio_pids, pid))
+            record._schedule()
+            return record
+        except (psutil.Error, OSError) as error:
+            logger.warning(f"无法读取模拟器音频进程，跳过静音：{error}")
+            return None
 
-
-async def apply_launch_audio_mute(
-    states_store: Dict[str, AudioMuteRecord],
-    idx: str,
-    resolve_pids: Callable[[], Awaitable[List[int]]],
-    *,
-    silence_enabled: Callable[[], bool],
-) -> None:
-    """静默模式下静音全新启动实例的声音，把记录存入 ``states_store``。
-
-    只对实例由本次 ``open()`` 全新拉起的情况调用——已在线早退的实例可能是用户手动
-    开着的，不能动。PID 查询完成后，音频会话由后台任务跟随（见
-    :class:`AudioMuteRecord`），启动流程不等待会话建立。PID 查询只在开启静默时
-    执行，查询与静音准备的任何失败只记日志，不影响启动。
-    """
-    if not IS_WINDOWS:
-        return
-    try:
-        if not silence_enabled():
+    def _schedule(self) -> None:
+        # 等待首次发声期间不占用插件后台名额，也不阻塞宿主重载预检。
+        if self.group.closing:
             return
-        pids = await resolve_pids()
-        if not pids:
+        if time.monotonic() >= self.deadline:
+            logger.warning(f"等待模拟器音频会话超时：{sorted(self.pending)}")
             return
-        old = states_store.get(idx)
-        if old is not None and old.task is not None and not old.task.done():
-            old.task.cancel()
-        record = AudioMuteRecord(pids=set(pids))
-        record.task = asyncio.create_task(_watch_and_mute(record))
-        states_store[idx] = record
-        logger.debug(f"开始跟随静音模拟器 {idx} 的音频进程: {sorted(record.pids)}")
-    except Exception:  # noqa: BLE001 - 音频辅助步骤失败不应阻断模拟器启动
-        logger.opt(exception=True).warning(f"模拟器 {idx} 音频静音失败，将继续运行")
+        self.task = self.group.spawn(self._mute, retain_result=False)
+        if self.task is None:
+            self.timer = asyncio.get_running_loop().call_later(5, self._schedule)
 
-
-async def restore_audio_before_close(
-    states_store: Dict[str, AudioMuteRecord], idx: str
-) -> None:
-    """关闭实例前还原 ``apply_launch_audio_mute`` 的静音状态并停掉跟随任务。
-
-    实例已被外部关掉时音频会话随之销毁，等价跳过；极端时序下飞行中的一轮静音可能
-    落在还原之后，此时实例已在关闭流程里，会话随进程销毁。失败只记日志，不阻断
-    关闭流程。
-    """
-    if not IS_WINDOWS:
-        return
-    record = states_store.pop(idx, None)
-    if record is None:
-        return
-    if record.task is not None and not record.task.done():
-        record.task.cancel()
+    async def _mute(self) -> None:
         try:
-            await record.task
-        except asyncio.CancelledError:
-            pass
-        except Exception:  # noqa: BLE001 - 跟随任务的意外异常不应阻断关闭流程
-            logger.opt(exception=True).warning("音频静音跟随任务异常退出")
-    if not record.states:
-        return
-    try:
-        from auto_mas_core.host.utils import audio
-    except ImportError:
-        logger.warning("音频静音组件不可用（缺少 pycaw），跳过还原")
-        return
-    restored = await audio.restore_processes(record.states)
-    if restored:
-        logger.info(f"已还原模拟器 {idx} 的音频静音状态: {sorted(restored)}")
-    else:
-        logger.debug(f"模拟器 {idx} 的音频进程已退出，无需还原静音状态")
+            from auto_mas_core.host.utils import audio
+        except ImportError:
+            logger.warning("音频静音组件不可用，跳过静音")
+            return
 
+        # 音频枚举在线程里执行。即使宿主取消本次检查，也要收回已经修改的原值。
+        async with asyncio.TaskGroup() as group:
+            sample = group.create_task(audio.mute_once(self.pending))
+            try:
+                self.states.update(await asyncio.shield(sample))
+            except asyncio.CancelledError:
+                self.states.update(await sample)
+                raise
+        self.pending.difference_update(self.states)
+        if self.pending:
+            self.timer = asyncio.get_running_loop().call_later(5, self._schedule)
 
-_WINDOW_RESOLVE_TIMEOUT = 1.0
-"""解析实例主窗口句柄的上限（秒）：实例刚启动时窗口可能还没建出来"""
+    async def restore(self) -> None:
+        if self.task is not None:
+            await self.task.wait_done()
+        if self.timer is not None:
+            self.timer.cancel()
+        if self.states:
+            from auto_mas_core.host.utils import audio
 
-_WINDOW_POLL_INTERVAL = 0.5
-"""窗口句柄重读与可见性轮询的间隔（秒）"""
+            await audio.restore_processes(self.states)

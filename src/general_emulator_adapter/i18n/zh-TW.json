@@ -1,3 +1,11 @@
 {
-  "plugins.general_emulator_adapter.display_name": "通用模擬器適配"
+  "plugins.general_emulator_adapter.display_name": "通用模擬器適配",
+  "plugins.general_emulator_adapter.game.config.info.adb_path.label": "ADB 程式",
+  "plugins.general_emulator_adapter.game.config.action.create_instance.label": "新增裝置連線",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.label": "移除裝置連線",
+  "plugins.general_emulator_adapter.device.config.action.delete_instance.confirm": "確定要移除裝置連線嗎？模擬器執行個體與其中的資料都會保留。",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.label": "ADB 位址",
+  "plugins.general_emulator_adapter.device.config.info.adb_address.tip": "請輸入 ADB 位址或裝置序號。",
+  "plugins.general_emulator_adapter.device.config.info.arguments.label": "啟動參數",
+  "plugins.general_emulator_adapter.device.config.info.arguments.tip": "每行輸入一個參數，行內的空格會保留。"
 }
